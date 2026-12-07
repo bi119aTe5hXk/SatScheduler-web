@@ -235,8 +235,11 @@ class ScheduleExecutor:
         cache = getattr(self.client, "cache", None)
         if not cache or not hasattr(cache, "get_entry") or not hasattr(cache, "replace_payload"):
             return
-        key = f"observations:{station.station_id}:1:first"
+        key = f"timeline:{station.station_id}"
         entry = cache.get_entry(key)
+        if not entry:
+            key = f"observations:{station.station_id}:1:first"
+            entry = cache.get_entry(key)
         if not entry or not isinstance(entry.get("payload"), dict):
             return
         passes_by_key = {

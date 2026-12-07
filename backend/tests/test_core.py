@@ -354,6 +354,34 @@ async def test_forced_upcoming_refresh_forces_every_page(database: Database, mon
     assert calls == [(4856, None, True), (4856, "page-2", True)]
 
 
+@pytest.mark.asyncio
+async def test_timeline_only_replaces_complete_snapshot(database: Database, monkeypatch):
+    cache = PersistentCache(database)
+    client = SatNOGSClient(cache, "")
+    broken = False
+
+    async def fake_page(station_id, *, future, cursor, use_cache):
+        assert future and not use_cache
+        if cursor is None:
+            return {"results": [{"id": 3 if broken else 1}], "next_cursor": "second"}
+        if broken:
+            assert cache.get_entry("timeline:4856")["payload"]["results"] == [{"id": 1}, {"id": 2}]
+            raise RuntimeError("second page failed")
+        return {"results": [{"id": 2}], "next_cursor": None}
+
+    monkeypatch.setattr(client, "observation_page", fake_page)
+    try:
+        await client.refresh_timeline(4856)
+        broken = True
+        with pytest.raises(RuntimeError, match="second page failed"):
+            await client.refresh_timeline(4856)
+        assert cache.get_entry("timeline:4856")["payload"] == {
+            "results": [{"id": 1}, {"id": 2}], "pages": 2
+        }
+    finally:
+        await client.close()
+
+
 def test_sort_modes_are_distinct():
     first = make_target(0, "First")
     second = make_target(1, "Second")

@@ -119,6 +119,7 @@ const defaultSettings: Settings = {
   sort_mode: 'list_priority', trigger_mode: 'disabled', daily_time_local: '03:00',
   interval_hours: 6, upcoming_auto_refresh_enabled: false, upcoming_auto_refresh_hours: 6,
   overview_globe_enabled: true, reception_health_warning_enabled: true,
+  reception_auto_refresh_enabled: true, reception_auto_refresh_hours: 1, reception_push_enabled: false,
   horizon_hours: 48, lead_minutes: 10, satellites_per_run: 15,
   api_request_interval_seconds: 4, retry_individually: true, conflict_buffer_seconds: 300,
 }
@@ -303,10 +304,11 @@ function Dashboard({ config, settings, targets, onNavigate, onNotify }: { config
   const [backgroundTimelineRefresh, setBackgroundTimelineRefresh] = useState(false)
   const [receptionWarningDismissed, setReceptionWarningDismissed] = useState(false)
   const [refreshProgress, setRefreshProgress] = useState({ page: 0, records: 0 })
-  const refreshInFlight = useRef(false), receptionRefreshInFlight = useRef(false), timelinePollTimer = useRef<number | null>(null), receptionPollTimer = useRef<number | null>(null)
+  const refreshInFlight = useRef(false), receptionRefreshInFlight = useRef(false)
   const refreshTimeline = async (force = false) => {
     if (refreshInFlight.current) return
-    refreshInFlight.current = true; setRefreshing(true); setRefreshProgress({ page: 0, records: 0 })
+    refreshInFlight.current = true
+    if (force) setRefreshing(true)
     try {
       const value = await api<any>(`/observations/overview${force ? '?force=true' : ''}`)
       const items = activeUpcoming(value.results || []).sort((a, b) => new Date(a.start || 0).getTime() - new Date(b.start || 0).getTime())
@@ -314,33 +316,27 @@ function Dashboard({ config, settings, targets, onNavigate, onNotify }: { config
       setUpcoming(items)
       const refreshingOnServer = Boolean(value.cache?.refreshing)
       setBackgroundTimelineRefresh(refreshingOnServer)
-      if (refreshingOnServer) {
-        if (timelinePollTimer.current) window.clearTimeout(timelinePollTimer.current)
-        timelinePollTimer.current = window.setTimeout(() => { timelinePollTimer.current = null; void refreshTimeline(false).catch(() => {}) }, 15000)
-      }
     } finally { refreshInFlight.current = false; setRefreshing(false) }
   }
   const refreshReceptions = async (force = false) => {
     if (receptionRefreshInFlight.current) return
-    receptionRefreshInFlight.current = true; setRefreshingReceptions(true)
+    receptionRefreshInFlight.current = true
+    if (force) setRefreshingReceptions(true)
     try {
-      const value = await api<any>(`/observations/receptions${force ? '?force=true' : ''}`), items = value.results || []
+      const value = await api<any>(`/observations/reception-monitor${force ? '?force=true' : ''}`), items = value.results || []
       setReceptions(items)
-      if (value.cache?.refreshing) {
-        if (receptionPollTimer.current) window.clearTimeout(receptionPollTimer.current)
-        receptionPollTimer.current = window.setTimeout(() => { receptionPollTimer.current = null; void refreshReceptions(false).catch(() => {}) }, 15000)
-      }
     } finally { receptionRefreshInFlight.current = false; setRefreshingReceptions(false) }
   }
   useEffect(() => {
     void refreshTimeline(false).catch(() => {})
-    return () => {
-      if (timelinePollTimer.current) window.clearTimeout(timelinePollTimer.current)
-      if (receptionPollTimer.current) window.clearTimeout(receptionPollTimer.current)
-    }
   }, [])
   useEffect(() => {
     void refreshReceptions(false).catch(() => {})
+    const poll = window.setInterval(() => {
+      void refreshTimeline(false).catch(() => {})
+      void refreshReceptions(false).catch(() => {})
+    }, 15000)
+    return () => window.clearInterval(poll)
   }, [])
   useEffect(() => {
     setUpcoming(current => {
@@ -928,31 +924,15 @@ function ObservationList({ future, title, targets, selectedId, onNavigate, onNot
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
-    setLoading(true); setProgress({ page: 0, records: items.length })
-    const collected: Observation[] = [], seenIds = new Set<number>(), seenCursors = new Set<string>()
-    let nextCursor: string | null = null, pages = 0
-    let serverRefreshing = false
+    if (!silent) setLoading(true)
     try {
-      while (pages < 20) {
-        const params = new URLSearchParams()
-        if (nextCursor) params.set('cursor', nextCursor)
-        if (force) params.set('force', 'true')
-        const data = await api<any>(`/observations/upcoming${params.size ? `?${params}` : ''}`, { signal: controller.signal })
-        serverRefreshing = serverRefreshing || Boolean(data.cache?.refreshing)
-        pages += 1
-        for (const item of data.results || []) if (!seenIds.has(item.id)) { seenIds.add(item.id); collected.push(item) }
-        collected.sort((a, b) => new Date(a.start || 0).getTime() - new Date(b.start || 0).getTime())
-        const active = activeUpcoming(collected)
-        setItems(active); setProgress({ page: pages, records: active.length })
-        nextCursor = data.next_cursor || null
-        if (!nextCursor || seenCursors.has(nextCursor)) break
-        seenCursors.add(nextCursor)
-      }
-      if (serverRefreshing) pollAfterServerRefresh()
-      if (!silent) onNotify(`Upcoming observations updated: ${collected.length} records from ${pages} page${pages === 1 ? '' : 's'}.`, 'success')
+      const data = await api<any>(`/observations/overview${force ? '?force=true' : ''}`, { signal: controller.signal })
+      const active = activeUpcoming(data.results || [])
+      setItems(active); setProgress({ page: data.cache?.pages || 0, records: active.length })
+      if (force) onNotify(`Upcoming observations updated: ${active.length} records.`, 'success')
     } catch (error) {
       if ((error as Error).name !== 'AbortError') {
-        onNotify(`Upcoming observations ${collected.length ? 'partially updated' : 'update failed'} after page ${pages}: ${String(error)}`, 'error')
+        if (!silent) onNotify(`Upcoming refresh failed: ${String(error)}`, 'error')
       }
     } finally {
       if (request.current === controller) { request.current = null; setLoading(false) }
@@ -988,7 +968,8 @@ function ObservationList({ future, title, targets, selectedId, onNavigate, onNot
   useEffect(() => {
     setItems([]); setCursor(null); setProgress({ page: 0, records: 0 })
     if (future) void loadUpcoming(false); else void loadReceptionPage(true, false)
-    return () => { request.current?.abort(); if (serverRefreshPollTimer.current) window.clearTimeout(serverRefreshPollTimer.current) }
+    const poll = future ? window.setInterval(() => void loadUpcoming(false, true), 15000) : undefined
+    return () => { window.clearInterval(poll); request.current?.abort(); if (serverRefreshPollTimer.current) window.clearTimeout(serverRefreshPollTimer.current) }
   }, [future])
   const receptionStatus = (item: Observation): 'good' | 'bad' | 'unknown' | 'failed' => { const value = String(item.vetted_status || item.status || '').toLocaleLowerCase(); return value === 'good' ? 'good' : value === 'bad' ? 'bad' : value === 'failed' ? 'failed' : 'unknown' }
   const visibleItems = future ? activeUpcoming(items, now.getTime()) : items
@@ -1129,12 +1110,33 @@ function SettingsPage({ value, config, onSaved, onNotify }: { value: Settings; c
   useEffect(() => setForm(value), [value])
   const set = (key: keyof Settings, val: any) => setForm({ ...form, [key]: val })
   const save = async () => { await api('/settings', { method: 'PUT', body: JSON.stringify(form) }); await onSaved(); onNotify('Scheduler settings saved successfully.', 'success') }
+  const subscribeToPush = async () => {
+    if (!window.isSecureContext || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      throw new Error('Web Push requires HTTPS (or localhost) and a supported browser.')
+    }
+    if (await Notification.requestPermission() !== 'granted') throw new Error('Notification permission was not granted.')
+    await navigator.serviceWorker.register('/push-worker.js')
+    const registration = await navigator.serviceWorker.ready
+    const { key } = await api<{ key: string }>('/push/key')
+    const subscription = await registration.pushManager.getSubscription() ||
+      await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
+    await api('/push/subscription', { method: 'POST', body: JSON.stringify(subscription) })
+    onNotify('This browser is subscribed. Save settings to enable alerts.', 'success')
+  }
   const exportFilename = () => { const now = new Date(), pad = (part: number) => String(part).padStart(2, '0'); return `SatScheduler-WatchList-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.json` }
   const download = async () => { const payload = await api<any>('/export'); const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }); const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = exportFilename(); anchor.click(); URL.revokeObjectURL(url); onNotify(`Exported ${targetCount(payload) || 0} watch-list targets.`, 'success') }
   const targetCount = (payload: any) => Array.isArray(payload?.targets) ? payload.targets.length : Array.isArray(payload) ? payload.length : Array.isArray(payload?.watch_targets) ? payload.watch_targets.length : Array.isArray(payload?.watchTargets) ? payload.watchTargets.length : Array.isArray(payload?.androidWatchTargets) ? payload.androidWatchTargets.length : null
   const chooseFile = async (file?: File) => { if (!file) return; try { const text = await file.text(); const payload = JSON.parse(text); const count = targetCount(payload); if (count == null) throw new Error('This file does not contain a SatScheduler targets array.'); setImportText(JSON.stringify(payload, null, 2)); setImportFileName(`${file.name} · ${count} targets`) } catch (error) { setImportText(''); setImportFileName(''); onNotify(`Cannot read import file: ${String(error)}`, 'error') } }
   const importConfig = async () => { const payload = JSON.parse(importText), count = targetCount(payload); if (count == null) throw new Error('JSON does not contain a SatScheduler targets array.'); if (!confirm(`Import ${count} targets for station ${config?.station?.station_id || '—'} and replace the current watch list? Targets for other stations will be skipped.`)) return; const result = await api<{ imported: number; skipped_station_mismatch: number }>('/import?replace=true', { method: 'POST', body: JSON.stringify(payload) }); setImportText(''); setImportFileName(`Imported ${result.imported} · skipped ${result.skipped_station_mismatch} for station mismatch`); await onSaved(); onNotify(`Import completed: ${result.imported} targets imported, ${result.skipped_station_mismatch} skipped.`, 'success') }
   return <div className="page"><PageHeader eyebrow="SYSTEM CONFIGURATION" title="Scheduler settings" action={<button className="primary" onClick={() => save().catch(e => onNotify(String(e), 'error'))}>Save settings</button>} />
+    <section className="panel"><div className="panel-title"><h2>Receiver monitoring</h2></div>
+      <div className="form-grid">
+        <label><input type="checkbox" checked={form.reception_auto_refresh_enabled} onChange={e => set('reception_auto_refresh_enabled', e.target.checked)} /> Refresh the latest Reception page on the server</label>
+        {form.reception_auto_refresh_enabled && <NumberField label="Reception refresh hours" value={form.reception_auto_refresh_hours} min={1} max={24} onChange={value => set('reception_auto_refresh_hours', value)} />}
+        <label><input type="checkbox" checked={form.reception_push_enabled} onChange={e => set('reception_push_enabled', e.target.checked)} /> Push alert after three consecutive Failed receptions</label>
+      </div>
+      {form.reception_push_enabled && <><p>Enable automatic Reception refresh for monitoring while the page is closed. Subscribe each browser separately; HTTPS or localhost is required.</p><button type="button" className="ghost" onClick={() => subscribeToPush().catch(e => onNotify(String(e), 'error'))}>Subscribe this browser</button></>}
+    </section>
     <section className="split"><div className="panel"><div className="panel-title"><h2>Prediction and ranking</h2></div><div className="form-grid"><label>Primary engine<select value={form.prediction_engine} onChange={e => set('prediction_engine', e.target.value)}><option value="satnogs_predict">SatNOGS Predict</option><option value="skyfield">Direct Skyfield</option></select><small className="field-help">The engine used to calculate pass times, elevation and azimuth. This engine supplies the actual scheduling candidates.</small></label><label>Sort mode<select value={form.sort_mode} onChange={e => set('sort_mode', e.target.value)}><option value="list_priority">List priority</option><option value="list_priority_best_elevation">List priority + best elevation</option><option value="best_elevation">Best elevation only</option><option value="satnogs_default">SatNOG default mode</option></select><small className="field-help">Controls which candidate passes are considered first when passes conflict or a run limit is reached.</small></label></div><label className="check setting-check"><input type="checkbox" checked={form.comparison_enabled} onChange={e => set('comparison_enabled', e.target.checked)} /><span>Run the secondary prediction engine for comparison<small className="field-help">Calculates the same passes with the other engine and records timing differences. It does not change which engine schedules observations.</small></span></label><div className="setting-divider"><small>OVERVIEW DISPLAY</small><strong>Browser rendering and warnings</strong></div><label className="check setting-check setting-switch"><input type="checkbox" checked={form.overview_globe_enabled} onChange={e => set('overview_globe_enabled', e.target.checked)} /><span>Show ENCOM Globe on Overview<small className="field-help">Uses the real encom-globe WebGL renderer below the Polar plot. Disable this on low-power client devices if the page feels heavy.</small></span></label><label className="check setting-check setting-switch"><input type="checkbox" checked={form.reception_health_warning_enabled} onChange={e => set('reception_health_warning_enabled', e.target.checked)} /><span>Warn when the latest five Receptions have no Audio or Waterfall<small className="field-help">Shows a full-screen warning on Overview when all five latest reception records are missing both files. Enabled by default.</small></span></label></div>
       <div className="panel"><div className="panel-title"><div><small>AUTOMATIC BATCH SCHEDULING</small><h2>Automatic execution</h2></div></div><div className="form-grid"><label>Mode<select value={form.trigger_mode} onChange={e => set('trigger_mode', e.target.value)}><option value="disabled">Disabled</option><option value="daily">Daily, station local time</option><option value="interval">Every N hours</option></select><small className="field-help">Choose whether automatic planning is disabled, runs once per local day, or repeats at an hourly interval.</small></label>{form.trigger_mode === 'daily' && <label>Daily time<input type="time" value={form.daily_time_local} onChange={e => set('daily_time_local', e.target.value)} /><small className="field-help">Interpreted in the station timezone configured by Docker Compose.</small></label>}{form.trigger_mode === 'interval' && <NumberField label="Interval hours" help="The interval is measured between automatic runs." value={form.interval_hours} min={1} max={48} onChange={v => set('interval_hours', v)} />}<div className="setting-divider"><small>AUTOMATIC TIMELINE REFRESH</small><strong>Upcoming cache</strong></div><label className="check setting-check setting-switch"><input type="checkbox" checked={form.upcoming_auto_refresh_enabled} onChange={e => set('upcoming_auto_refresh_enabled', e.target.checked)} /><span>Automatically refresh Upcoming on the server<small className="field-help">Runs independently in the Docker service, including when no browser is open.</small></span></label>{form.upcoming_auto_refresh_enabled && <NumberField label="Upcoming refresh hours" help="The server fetches the complete station timeline every 1–24 hours." value={form.upcoming_auto_refresh_hours} min={1} max={24} step={1} onChange={v => set('upcoming_auto_refresh_hours', v)} />}</div></div></section>
     <section className="split"><div className="panel"><div className="panel-title"><h2>Planning, batch and API policy</h2></div><div className="form-grid"><NumberField label="Horizon hours" help="How far ahead both manual and automatic planning calculate. SatNOGS accepts at most 48 hours." value={form.horizon_hours} min={0.5} max={48} step={0.5} onChange={v => set('horizon_hours', v)} /><NumberField label="Lead time minutes" help="Starts the planning window this many minutes after calculation begins, avoiding observations too close to submit safely." value={form.lead_minutes} min={1} max={180} onChange={v => set('lead_minutes', v)} /><NumberField label="Satellites / run" help="Number of planned observations sent in each SatNOGS batch request. For example, 60 observations with a value of 15 are submitted as four API batches." value={form.satellites_per_run} min={1} max={50} onChange={v => set('satellites_per_run', v)} /><NumberField label="API request interval seconds" help="Minimum delay between real SatNOGS HTTP requests, including pagination and scheduling POSTs. It is not applied to local orbit calculations. 3–5 seconds is recommended to avoid HTTP 429." value={form.api_request_interval_seconds} min={0.5} max={30} step={0.5} onChange={v => set('api_request_interval_seconds', v)} /><NumberField label="Conflict buffer seconds" help="Safety margin applied only around reservations already present at the station. Planned passes are compared using their actual times. 300 seconds matches the iOS planner." value={form.conflict_buffer_seconds} min={0} max={3600} onChange={v => set('conflict_buffer_seconds', v)} /></div><label className="check setting-check"><input type="checkbox" checked={form.retry_individually} onChange={e => set('retry_individually', e.target.checked)} /><span>Retry failed batches one observation at a time<small className="field-help">All batch requests are attempted first. Afterwards, every observation from a failed batch is retried separately so one invalid pass does not block the rest.</small></span></label></div>

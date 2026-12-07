@@ -517,6 +517,29 @@ class SatNOGSClient:
             seen.add(cursor)
         return results
 
+    async def refresh_timeline(self, station_id: int) -> None:
+        key = f"timeline:{station_id}"
+        async with self.cache._lock(key):
+            cursor = None
+            seen = set()
+            results = {}
+            for _ in range(100):
+                page = await self.observation_page(
+                    station_id, future=True, cursor=cursor, use_cache=False
+                )
+                results.update((str(item["id"]), item) for item in page["results"])
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    self.cache.set_entry(key, "timeline", {
+                        "results": sorted(results.values(), key=lambda item: item.get("start") or ""),
+                        "pages": len(seen) + 1,
+                    }, ONE_HOUR)
+                    return
+                if cursor in seen:
+                    break
+                seen.add(cursor)
+            raise SatNOGSError("Upcoming pagination did not complete")
+
     async def create_observations(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not self.api_token:
             raise SatNOGSError("SATNOGS_API_TOKEN is not configured")

@@ -72,6 +72,13 @@ This keeps the normal `compose.yaml` focused on pulling the published image for 
 
 ## Cache behavior
 
+Enable server-side Upcoming refresh in Settings to keep the timeline up to date even with all
+browsers closed. The previous SQLite snapshot stays visible until every page has been fetched.
+Receiver monitoring fetches only the newest Reception page (hourly by default).
+For browser alerts, enable push alerts in Settings, subscribe this browser, and save.
+Web Push requires HTTPS or localhost and permission in each browser. Three consecutive Failed
+receptions generate one alert per incident; this indicates a possible problem, not a confirmed cause.
+
 Frequently used SatNOGS data is cached in SQLite to reduce API calls. Satellite catalogs,
 transmitters, TLEs, station details, Upcoming pages, Reception pages and planning results are reused
 when fresh. Expired list data can still be shown immediately while the backend refreshes it in the

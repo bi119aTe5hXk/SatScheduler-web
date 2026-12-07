@@ -13,6 +13,13 @@ SETTINGS_KEY = "scheduler_settings"
 HORIZON_48_MIGRATION_KEY = "scheduler_horizon_default_48_migrated"
 
 
+def configured_station_id(database: Database) -> int:
+    station_id = ENV.station_id or database.get_setting("station_config", {}).get("station_id")
+    if not station_id:
+        raise ValueError("SATNOGS_STATION_ID is not configured")
+    return int(station_id)
+
+
 def get_scheduler_settings(database: Database) -> SchedulerSettings:
     raw = database.get_setting(SETTINGS_KEY, {})
     if (

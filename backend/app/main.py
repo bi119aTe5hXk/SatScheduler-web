@@ -20,6 +20,8 @@ from app.groundtrack import observation_ground_track
 from app.import_export import export_configuration, import_configuration
 from app.jobs import AutomaticScheduler
 from app.planner import Planner
+from app.push import push_public_key, valid_endpoint
+from app.service import configured_station_id
 from app.satnogs import SatNOGSClient, SatNOGSError
 from app.schemas import (
     PlanRequest,
@@ -68,7 +70,6 @@ plan_task: asyncio.Task | None = None
 schedule_task: asyncio.Task | None = None
 schedule_cancel_requested = False
 observation_refresh_tasks: dict[str, asyncio.Task] = {}
-future_refresh_tasks: dict[int, asyncio.Task] = {}
 
 
 def _cached_job(key: str, ttl: timedelta = timedelta(hours=1)) -> dict[str, Any] | None:
@@ -172,23 +173,6 @@ def _cached_future_observations(station_id: int) -> tuple[list[dict[str, Any]], 
         return None
     metadata = {"fresh": fresh, "pages": pages, "refreshing": False}
     return results, metadata
-
-
-async def _refresh_future_observations(station_id: int) -> None:
-    try:
-        await client.all_future_observations(station_id, force=True)
-    except Exception:
-        logging.exception("Background full Upcoming refresh failed")
-
-
-def _start_future_refresh(station_id: int) -> bool:
-    task = future_refresh_tasks.get(station_id)
-    if task and not task.done():
-        return True
-    task = asyncio.create_task(_refresh_future_observations(station_id))
-    future_refresh_tasks[station_id] = task
-    task.add_done_callback(lambda _: future_refresh_tasks.pop(station_id, None))
-    return True
 
 
 async def _run_plan_job(job_id: str, request: PlanRequest) -> None:
@@ -540,18 +524,48 @@ async def observations_upcoming(cursor: str | None = Query(default=None), force:
 
 @app.get("/api/observations/overview")
 async def observations_overview(force: bool = False):
-    station = await resolve_station(database, client)
-    if not force:
-        cached = _cached_future_observations(station.station_id)
-        if cached:
-            results, metadata = cached
-            if not metadata["fresh"]:
-                metadata["refreshing"] = _start_future_refresh(station.station_id)
-            results.sort(key=lambda item: item.get("start", ""))
-            return {"results": results, "cache": metadata}
-    results = await client.all_future_observations(station.station_id, force=force)
-    results.sort(key=lambda item: item.get("start", ""))
-    return {"results": results, "cache": {"fresh": True, "refreshing": False}}
+    station_id = configured_station_id(database)
+    if force:
+        await automatic_scheduler.refresh_upcoming(raise_errors=True)
+    entry = cache.get_entry(f"timeline:{station_id}")
+    legacy = _cached_future_observations(station_id) if not entry else None
+    payload = entry["payload"] if entry else {"results": legacy[0] if legacy else [],
+                                               "pages": legacy[1]["pages"] if legacy else 0}
+    return {**payload, "cache": {"pages": payload["pages"],
+                                "refreshing": automatic_scheduler.upcoming_refreshing,
+                                "fetched_at": entry["fetched_at"] if entry else None}}
+
+
+@app.get("/api/observations/reception-monitor")
+async def reception_monitor(force: bool = False):
+    station_id = configured_station_id(database)
+    if force:
+        await automatic_scheduler.refresh_receptions(raise_errors=True)
+    entry = cache.get_entry(f"observations:{station_id}:0:first")
+    return entry["payload"] if entry else {"results": []}
+
+
+@app.get("/api/push/key")
+async def browser_push_key():
+    return {"key": push_public_key(database)}
+
+
+@app.post("/api/push/subscription")
+async def browser_push_subscription(payload: dict[str, Any] = Body(...)):
+    endpoint = payload.get("endpoint")
+    keys = payload.get("keys")
+    try:
+        valid = isinstance(endpoint, str) and len(endpoint) <= 4096 and valid_endpoint(endpoint)
+    except ValueError:
+        valid = False
+    if not valid or not isinstance(keys, dict) or not all(
+        isinstance(keys.get(key), str) and 1 <= len(keys[key]) <= 256 for key in ("auth", "p256dh")
+    ):
+        raise HTTPException(400, "Unsupported browser push subscription")
+    subscriptions = database.get_setting("push_subscriptions", {})
+    subscriptions[endpoint] = {"endpoint": endpoint, "keys": {"auth": keys["auth"], "p256dh": keys["p256dh"]}}
+    database.set_setting("push_subscriptions", subscriptions)
+    return {"subscribed": True}
 
 
 @app.get("/api/observations/receptions")
@@ -567,7 +581,7 @@ async def observations_receptions(
     observer: str | None = Query(default=None),
     status: str | None = Query(default=None),
 ):
-    station = await resolve_station(database, client)
+    station_id = configured_station_id(database)
     if status and status not in {"good", "bad", "unknown", "failed"}:
         raise HTTPException(400, "Reception status must be good, bad, unknown or failed")
     filters: dict[str, Any] = {}
@@ -593,14 +607,17 @@ async def observations_receptions(
     except SatNOGSError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    if not filters and not cursor and get_scheduler_settings(database).reception_auto_refresh_enabled:
+        payload = await reception_monitor(force)
+        return payload
     if not filters and not force:
         cached = _cached_observation_page_response(
-            station.station_id, future=False, cursor=cursor
+            station_id, future=False, cursor=cursor
         )
         if cached:
             return cached
     return await client.observation_page(
-        station.station_id,
+        station_id,
         future=False,
         cursor=cursor,
         use_cache=True,
